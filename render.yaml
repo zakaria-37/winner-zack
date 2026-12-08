@@ -22,9 +22,11 @@ services:
       - key: ANTHROPIC_MODEL
         value: claude-sonnet-5-5
       - key: NICHES_PER_RUN
-        value: "4"
+        value: "1"
       - key: MAX_SEARCHES_PER_NICHE
-        value: "8"
+        value: "5"
+      - key: CRON_SCHEDULE
+        value: "*/5 * * * *"
 
 databases:
   - name: winner-zack-db
