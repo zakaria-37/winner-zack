@@ -27,6 +27,8 @@ services:
         value: "5"
       - key: CRON_SCHEDULE
         value: "*/5 * * * *"
+      - key: KEEP_AWAKE
+        value: "1"
 
 databases:
   - name: winner-zack-db
