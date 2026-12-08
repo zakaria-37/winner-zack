@@ -1,5 +1,5 @@
 // Service worker : l'app s'ouvre même hors ligne avec les derniers produits vus.
-const VERSION = 'wz-v3';
+const VERSION = 'wz-v4';
 const SHELL = ['/', '/app.js', '/styles.css', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {

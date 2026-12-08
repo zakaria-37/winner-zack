@@ -38,13 +38,25 @@ function scheduleLabel(expr = process.env.CRON_SCHEDULE || '0 6 * * *') {
   return `selon « ${expr} »`;
 }
 
-app.get('/api/me', auth, (_req, res) => res.json({
-  ok: true,
-  research: R.canResearch(),
-  engine: R.engineLabel(),
-  schedule: scheduleLabel(),
-  discoveryEvery: parseInt(process.env.DISCOVERY_EVERY || '6', 10),
-}));
+const DAILY_SCHEDULE = process.env.CLAUDE_DAILY_SCHEDULE || '0 7 * * *';
+
+app.get('/api/me', auth, async (_req, res) => {
+  const last = R.dailyEnabled() ? await R.lastDailyRun() : null;
+  res.json({
+    ok: true,
+    research: R.canResearch(),
+    engine: R.engineLabel(),
+    schedule: scheduleLabel(),
+    discoveryEvery: parseInt(process.env.DISCOVERY_EVERY || '6', 10),
+    daily: {
+      enabled: R.dailyEnabled(),
+      model: R.DAILY_MODEL,
+      schedule: scheduleLabel(DAILY_SCHEDULE),
+      running: R.isDailyRunning(),
+      last: last ? last.started_at : null,
+    },
+  });
+});
 
 // Liste des produits : tri, filtre niche, suivis, recherche texte
 app.get('/api/products', auth, async (req, res) => {
@@ -124,8 +136,18 @@ app.post('/api/research', auth, async (req, res) => {
   res.json({ status: 'lancée' });
 });
 
+// Recherche profonde Claude du jour (une seule fois par jour : refusée si déjà faite il y a moins de 20 h)
+app.post('/api/research/daily', auth, async (_req, res) => {
+  if (!R.dailyEnabled()) return res.json({ status: 'désactivée (ajoutez ANTHROPIC_API_KEY)' });
+  if (R.isDailyRunning()) return res.json({ status: 'déjà en cours' });
+  const last = await R.lastDailyRun();
+  if (last && Date.now() - new Date(last.started_at) < 20 * 3600e3) return res.json({ status: 'déjà faite aujourd’hui' });
+  R.runDailyClaude({ trigger: 'claude quotidien (manuel)' }).catch(console.error);
+  res.json({ status: 'lancée' });
+});
+
 app.get('/api/runs', auth, async (_req, res) => {
-  res.json({ running: R.isRunning(), runs: await q('SELECT * FROM runs ORDER BY id DESC LIMIT 15') });
+  res.json({ running: R.isRunning(), dailyRunning: R.isDailyRunning(), runs: await q('SELECT * FROM runs ORDER BY id DESC LIMIT 15') });
 });
 
 app.get('/api/stats', auth, async (_req, res) => {
@@ -166,6 +188,9 @@ async function start() {
     R.fillMissingImages().catch(() => {});
   }, { timezone: 'Africa/Algiers' });
 
+  // Recherche profonde Claude : une fois par jour (CLAUDE_DAILY_SCHEDULE, défaut 7 h heure d'Alger)
+  cron.schedule(DAILY_SCHEDULE, () => R.runDailyClaude().catch(console.error), { timezone: 'Africa/Algiers' });
+
   // Garder le serveur gratuit éveillé (KEEP_AWAKE=1) : Render l'endort après 15 min sans visite.
   if (process.env.KEEP_AWAKE === '1' && process.env.RENDER_EXTERNAL_URL) {
     setInterval(() => fetch(`${process.env.RENDER_EXTERNAL_URL}/healthz`).catch(() => {}), 4 * 60e3);
@@ -174,6 +199,8 @@ async function start() {
   setTimeout(async () => {
     try {
       R.fillMissingImages().catch(() => {});
+      // Rattrapage : si la recherche Claude du jour n'a pas eu lieu (serveur endormi, redémarrage…)
+      R.runDailyClaude({ trigger: 'claude quotidien (rattrapage)' }).catch(console.error);
       if (!R.canResearch()) return;
       const last = (await q(`SELECT started_at FROM runs WHERE status='ok' ORDER BY id DESC LIMIT 1`))[0];
       if (!last || Date.now() - new Date(last.started_at) > 20 * 3600e3) R.runResearch({ trigger: 'au réveil' });

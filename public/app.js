@@ -77,14 +77,37 @@ async function renderFeed(followedOnly = false) {
     <div class="chips"><button class="chip ${!state.niche ? 'active' : ''}" data-niche="">Toutes les niches</button>
       ${state.niches.filter(n => n.count > 0).map(n => `<button class="chip ${state.niche === n.name ? 'active' : ''}" data-niche="${esc(n.name)}">${n.followed ? '★ ' : ''}${esc(short(n.name))}</button>`).join('')}</div>
     <div class="grid" id="list"><div class="skeleton"></div><div class="skeleton"></div></div>`;
-  const params = new URLSearchParams({ sort: state.sort, limit: 80 });
+  state.offset = 0;
+  state.followedOnly = followedOnly;
+  try {
+    const rows = await fetchPage();
+    $('#list').innerHTML = rows.length ? rows.map(card).join('') : `<div class="empty"><b>${followedOnly ? 'Aucun produit suivi' : 'Aucun produit'}</b>${followedOnly ? 'Touchez « ☆ Suivre » sur un produit : l’app cherchera plus de produits dans sa niche.' : 'Lancez une recherche dans l’onglet Recherche.'}</div>`;
+    moreButton(rows.length);
+  } catch (e) { if (e.message !== 'auth') $('#list').innerHTML = `<div class="empty"><b>Hors ligne</b>${esc(e.message)}</div>`; }
+}
+const PAGE = 60;
+async function fetchPage() {
+  const params = new URLSearchParams({ sort: state.sort, limit: PAGE, offset: state.offset });
   if (state.niche) params.set('niche', state.niche);
   if (state.search) params.set('search', state.search);
-  if (followedOnly) params.set('followed', '1');
+  if (state.followedOnly) params.set('followed', '1');
+  const rows = await api('/api/products?' + params);
+  state.offset += rows.length;
+  return rows;
+}
+function moreButton(lastCount) {
+  $('#more')?.remove();
+  if (lastCount < PAGE) return;
+  $('#list').insertAdjacentHTML('afterend', `<button class="btn block" id="more" style="margin:14px 0">Voir plus de produits (${state.offset} affichés)</button>`);
+}
+async function loadMore() {
+  const btn = $('#more');
+  if (btn) { btn.disabled = true; btn.textContent = 'Chargement…'; }
   try {
-    const rows = await api('/api/products?' + params);
-    $('#list').innerHTML = rows.length ? rows.map(card).join('') : `<div class="empty"><b>${followedOnly ? 'Aucun produit suivi' : 'Aucun produit'}</b>${followedOnly ? 'Touchez « ☆ Suivre » sur un produit : l’app cherchera plus de produits dans sa niche.' : 'Lancez une recherche dans l’onglet Recherche.'}</div>`;
-  } catch (e) { if (e.message !== 'auth') $('#list').innerHTML = `<div class="empty"><b>Hors ligne</b>${esc(e.message)}</div>`; }
+    const rows = await fetchPage();
+    $('#list').insertAdjacentHTML('beforeend', rows.map(card).join(''));
+    moreButton(rows.length);
+  } catch (e) { toast(e.message); if (btn) btn.disabled = false; }
 }
 const short = s => (s.length > 34 ? s.slice(0, 32) + '…' : s);
 
@@ -175,21 +198,30 @@ async function renderNiches() {
 // ---------- Onglet Recherche ----------
 let pollTimer;
 async function renderResearch() {
-  const [me, { running, runs }] = await Promise.all([api('/api/me'), api('/api/runs')]);
+  const [me, { running, dailyRunning, runs }] = await Promise.all([api('/api/me'), api('/api/runs')]);
+  const d = me.daily || {};
+  const doneToday = d.last && Date.now() - new Date(d.last) < 20 * 3600e3;
+  const dailyBox = `<div class="hero" style="margin-top:12px">
+      <h2>🧠 Recherche profonde Claude</h2>
+      <p>Une seule fois par jour, ${esc(d.schedule || 'chaque jour à 7 h')} : Claude (${esc(d.model || '')}) fouille tous les marchés du monde avec la méthode en 4 étapes (classements, preuves de ventes, vidéos virales, prix fournisseur) et ajoute jusqu’à 30 produits, dont de nouvelles niches.</p>
+      ${d.enabled ? '' : '<p class="err">Désactivée : ajoutez ANTHROPIC_API_KEY dans Render → Environment.</p>'}
+      <button class="btn block" id="runDaily" ${!d.enabled || dailyRunning || doneToday ? 'disabled' : ''}>${dailyRunning ? 'Recherche profonde en cours…' : doneToday ? '✓ Faite aujourd’hui (' + new Date(d.last).toLocaleTimeString('fr-FR', { timeStyle: 'short' }) + ')' : '🧠 Lancer la recherche du jour'}</button>
+    </div>`;
   view.innerHTML = `
     <div class="hero">
-      <h2>Recherche profonde</h2>
+      <h2>Veille automatique</h2>
       <p>Moteur : <b>${esc(me.engine || '—')}</b>. L’app interroge l’API officielle AliExpress (produits triés par ventes récentes), garde les sacs multifonction qui se vendent, détecte leurs fonctions, leur matière et leur difficulté, et découvre de nouvelles niches. En alternance avec vos niches suivies. Chaque produit reçoit un score calculé ici (ventes, tendance, vos préférences, faisabilité).</p>
       ${me.research ? '' : '<p class="err">Clés AliExpress absentes sur le serveur : ajoutez AE_APP_KEY et AE_APP_SECRET dans Render → Environment.</p>'}
       <button class="btn primary block" id="runAll" ${running || !me.research ? 'disabled' : ''}>${running ? 'Recherche en cours…' : '🚀 Lancer la veille'}</button>
       <div class="add-row" style="margin-top:10px"><input class="search" id="nicheQ" placeholder="Ou une niche précise : sac à dos enfant…"><button class="btn" id="runNiche" ${running || !me.research ? 'disabled' : ''}>Go</button></div>
       <p class="muted">Veille automatique ${esc(me.schedule || 'chaque jour à 6 h (heure d’Alger)')}${me.discoveryEvery > 0 ? ` · découverte de nouvelles niches toutes les ${me.discoveryEvery} veilles` : ''}${me.research ? '' : ' — en pause tant que les clés manquent'}.</p>
     </div>
+    ${dailyBox}
     <div class="section-title"><h2>Historique</h2></div>
     ${runs.length ? runs.map(r => `<div class="run"><div><b>${new Date(r.started_at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}</b> · ${esc(r.trigger)}<br><span class="muted">${esc(r.niches || '')}</span>${r.message ? `<div class="err">${esc(r.message)}</div>` : ''}</div>
       <div style="text-align:right"><span class="status ${r.status}">${r.status === 'running' ? 'en cours' : r.status}</span><br><span class="muted">${r.found} trouvés · ${r.added} nouveaux</span></div></div>`).join('') : '<p class="muted">Aucune recherche pour l’instant.</p>'}`;
   clearTimeout(pollTimer);
-  if (running && state.tab === 'research') pollTimer = setTimeout(renderResearch, 6000);
+  if ((running || dailyRunning) && state.tab === 'research') pollTimer = setTimeout(renderResearch, 6000);
 }
 
 async function launch(niche) {
@@ -273,6 +305,8 @@ document.addEventListener('click', async e => {
     if ('hint' in d) { localStorage.setItem('wz-hint', 'x'); return t.closest('.install').remove(); }
     if (t.id === 'btnRefresh') return refresh();
     if (t.id === 'runAll') return launch();
+    if (t.id === 'more') return loadMore();
+    if (t.id === 'runDaily') { const r = await api('/api/research/daily', { method: 'POST' }); toast(r.status === 'lancée' ? 'Recherche profonde lancée — quelques minutes' : r.status); return renderResearch(); }
     if (t.id === 'runNiche') { const v = $('#nicheQ').value.trim(); if (v) return launch(v); return; }
     if (t.id === 'addNiche') { const v = $('#newNiche').value.trim(); if (!v) return; await api('/api/niches/follow', { method: 'POST', body: JSON.stringify({ name: v }) }); toast('Niche suivie'); return renderNiches(); }
     if (t.id === 'login') {

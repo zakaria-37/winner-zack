@@ -23,8 +23,18 @@ services:
         sync: false
       - key: USE_CLAUDE
         value: "0"
+      - key: CLAUDE_DAILY
+        value: "1"
+      - key: CLAUDE_DAILY_SCHEDULE
+        value: "0 7 * * *"
+      - key: CLAUDE_DAILY_MODEL
+        value: claude-opus-5-5
+      - key: CLAUDE_DAILY_SEARCHES
+        value: "20"
       - key: MIN_VOLUME
-        value: "100"
+        value: "50"
+      - key: MAX_PER_QUERY
+        value: "20"
       - key: AE_QUERIES_PER_RUN
         value: "3"
       - key: AE_PAGES_PER_QUERY

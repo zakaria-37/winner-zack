@@ -3,6 +3,8 @@ const { q } = require('./db');
 const S = require('./scoring');
 const A = require('./algo');
 const AE = require('./sources/aliexpress');
+const AnthropicSDK = require('@anthropic-ai/sdk');
+const Anthropic = AnthropicSDK.default || AnthropicSDK;
 
 const DEFAULT_NICHES = [
   'sac à dos convertible (tote / sac à dos / bandoulière)',
@@ -125,32 +127,43 @@ Réponds UNIQUEMENT avec un bloc <json>[...]</json> : un tableau d'objets
 ${FORMAT},"niche"}`;
 }
 
-async function callClaude(prompt) {
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) throw new Error("ANTHROPIC_API_KEY manquante (à ajouter dans Render > Environment)");
-  let messages = [{ role: 'user', content: prompt }];
+// Appel à Claude via le SDK officiel, en streaming (une recherche profonde peut durer plusieurs minutes).
+// La recherche web côté serveur peut mettre le tour en pause (pause_turn) : on renvoie la réponse
+// telle quelle et le serveur reprend où il en était (même recherche, pas un nouvel appel « logique »).
+let claudeClient = null;
+function claude() {
+  if (!claudeClient) claudeClient = new Anthropic(); // lit ANTHROPIC_API_KEY
+  return claudeClient;
+}
+
+async function callClaude(prompt, { model = MODEL, maxSearches = MAX_SEARCHES, effort, maxTokens = 64000 } = {}) {
+  if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY manquante (à ajouter dans Render > Environment)');
+  const messages = [{ role: 'user', content: prompt }];
   let text = '';
-  for (let i = 0; i < 5; i++) {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 8000,
-        messages,
-        tools: [{ type: SEARCH_TOOL, name: 'web_search', max_uses: MAX_SEARCHES }],
-      }),
+  const usage = { input: 0, output: 0, searches: 0 };
+  for (let i = 0; i < 6; i++) {
+    const stream = claude().beta.messages.stream({
+      model,
+      max_tokens: maxTokens,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default', // si le modèle refuse, l'API relance sur un modèle de repli
+      ...(effort ? { output_config: { effort } } : {}),
+      tools: [{ type: SEARCH_TOOL, name: 'web_search', max_uses: maxSearches }],
+      messages,
     });
-    if (!res.ok) throw new Error(`API Claude ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const data = await res.json();
-    text += data.content.filter(b => b.type === 'text').map(b => b.text).join('');
-    // La recherche longue peut être mise en pause : on relance pour la suite.
-    if (data.stop_reason === 'pause_turn') {
-      messages = [...messages, { role: 'assistant', content: data.content }];
+    const msg = await stream.finalMessage();
+    usage.input += msg.usage?.input_tokens || 0;
+    usage.output += msg.usage?.output_tokens || 0;
+    usage.searches += msg.usage?.server_tool_use?.web_search_requests || 0;
+    if (msg.stop_reason === 'refusal') throw new Error(`Claude a refusé (${msg.stop_details?.category || 'sans catégorie'})`);
+    text += msg.content.filter(b => b.type === 'text').map(b => b.text).join('');
+    if (msg.stop_reason === 'pause_turn') {
+      messages.push({ role: 'assistant', content: msg.content });
       continue;
     }
     break;
   }
+  console.log(`[claude] ${model} : ${usage.input} jetons lus, ${usage.output} écrits, ${usage.searches} recherches web`);
   return text;
 }
 
@@ -285,9 +298,9 @@ async function upsertProduct(raw, niche, { fetchImage = true } = {}) {
 }
 
 // ---------- Moteur SANS IA (AliExpress + algorithmes) ----------
-const MIN_VOLUME = parseInt(process.env.MIN_VOLUME || '100', 10);       // ventes récentes minimum
+const MIN_VOLUME = parseInt(process.env.MIN_VOLUME || '50', 10);       // ventes récentes minimum
 const MIN_FEATURES = parseInt(process.env.MIN_FEATURES || '1', 10);     // fonctions détectées minimum
-const MAX_PER_QUERY = parseInt(process.env.MAX_PER_QUERY || '12', 10);  // produits gardés par requête
+const MAX_PER_QUERY = parseInt(process.env.MAX_PER_QUERY || '20', 10);  // produits gardés par requête
 const AE_QUERIES = parseInt(process.env.AE_QUERIES_PER_RUN || '3', 10); // requêtes par niche et par veille
 const AE_PAGES = parseInt(process.env.AE_PAGES_PER_QUERY || '2', 10);   // pages (50 produits) par requête
 const AE_REFRESH = parseInt(process.env.AE_REFRESH_PER_RUN || '40', 10); // produits connus relus par veille
@@ -466,6 +479,78 @@ async function runResearch({ trigger = 'manuel', niche = null } = {}) {
   }
 }
 
+// ---------- Recherche profonde Claude : UNE fois par jour ----------
+const DAILY_MODEL = process.env.CLAUDE_DAILY_MODEL || 'claude-opus-5-5';
+const DAILY_SEARCHES = parseInt(process.env.CLAUDE_DAILY_SEARCHES || '20', 10);
+const DAILY_PRODUCTS = parseInt(process.env.CLAUDE_DAILY_PRODUCTS || '30', 10);
+const DAILY_TRIGGER = 'claude quotidien';
+let dailyRunning = false;
+const dailyEnabled = () => !!process.env.ANTHROPIC_API_KEY && process.env.CLAUDE_DAILY !== '0';
+
+function buildDailyPrompt(niches, knownUrls) {
+  const followed = niches.filter(n => n.followed).map(n => n.name);
+  return `Tu fais LA grande veille du jour pour un fabricant algérien de bagagerie qui copie le CONCEPT (jamais la marque) des produits gagnants (« winners ») du monde entier.
+
+Niches de l'utilisateur (les ★ sont prioritaires) :
+${niches.map(n => `- ${n.followed ? '★ ' : ''}${n.name}${n.keywords ? ` (mots-clés appris : ${n.keywords})` : ''}`).join('\n')}
+
+Couvre TOUS les marchés, en commençant par ceux où un produit explose :
+${MARKETS.map(m => `- ${m.name} : ${m.sources}`).join('\n')}
+
+${DEEP_METHOD}
+
+Objectif : jusqu'à ${DAILY_PRODUCTS} produits multifonction, répartis sur ${followed.length ? 'les niches ★ d\'abord, puis ' : ''}les autres niches, PLUS quelques concepts qui montent et n'entrent dans aucune niche (donne-leur un nom de niche court en français).
+
+Déjà connus (ne pas répéter sauf si la preuve de ventes a changé) :
+${knownList(knownUrls)}
+
+${RULES}
+- "niche" : reprends EXACTEMENT le nom d'une niche ci-dessus (sans l'étoile), ou un nouveau nom court en français.
+
+Réponds UNIQUEMENT avec un bloc <json>[...]</json> : un tableau d'objets
+${FORMAT},"niche"}`;
+}
+
+async function lastDailyRun() {
+  return (await q(`SELECT started_at, status FROM runs WHERE trigger LIKE $1 AND status <> 'erreur' ORDER BY id DESC LIMIT 1`, [`${DAILY_TRIGGER}%`]))[0] || null;
+}
+
+// Lance la recherche profonde du jour, sauf si elle a déjà été faite il y a moins de 20 h.
+async function runDailyClaude({ trigger = DAILY_TRIGGER } = {}) {
+  if (!dailyEnabled()) return { status: 'désactivée' };
+  if (dailyRunning) return { status: 'déjà en cours' };
+  const last = await lastDailyRun();
+  if (last && Date.now() - new Date(last.started_at) < 20 * 3600e3) return { status: 'déjà faite aujourd’hui' };
+  dailyRunning = true;
+  const run = (await q('INSERT INTO runs(trigger, niches) VALUES($1, $2) RETURNING id', [trigger, `🧠 recherche profonde Claude (${DAILY_MODEL}) · tous marchés`]))[0];
+  let found = 0, added = 0;
+  try {
+    const niches = await q('SELECT name, followed, weight, keywords FROM niches ORDER BY followed DESC, weight DESC, name');
+    const known = (await q('SELECT url FROM products ORDER BY last_seen DESC LIMIT 80')).map(r => r.url);
+    const text = await callClaude(buildDailyPrompt(niches, known), { model: DAILY_MODEL, maxSearches: DAILY_SEARCHES, effort: 'high' });
+    const items = extractJson(text);
+    const byLower = new Map(niches.map(n => [n.name.toLowerCase(), n.name]));
+    for (const it of items) {
+      const raw = String(it.niche || '').replace(/^★\s*/, '').trim().slice(0, 120);
+      const name = byLower.get(raw.toLowerCase()) || raw || 'veille Claude';
+      if (!byLower.has(name.toLowerCase())) {
+        await q('INSERT INTO niches(name) VALUES($1) ON CONFLICT (name) DO NOTHING', [name]);
+        byLower.set(name.toLowerCase(), name);
+      }
+      found++;
+      if ((await upsertProduct(it, name)).added) added++;
+    }
+    await rescoreAll();
+    await q(`UPDATE runs SET status='ok', finished_at=NOW(), found=$2, added=$3 WHERE id=$1`, [run.id, found, added]);
+    return { status: 'ok', found, added };
+  } catch (e) {
+    await q(`UPDATE runs SET status='erreur', finished_at=NOW(), found=$2, added=$3, message=$4 WHERE id=$1`, [run.id, found, added, e.message]);
+    return { status: 'erreur', message: e.message };
+  } finally {
+    dailyRunning = false;
+  }
+}
+
 // Recalcule tous les scores après un changement d'apprentissage.
 async function rescoreAll() {
   const weights = Object.fromEntries((await q('SELECT name, weight FROM niches')).map(r => [r.name, r.weight]));
@@ -485,4 +570,4 @@ async function fillMissingImages(limit = 10) {
   }
 }
 
-module.exports = { runResearch, isRunning, canResearch, engineLabel, ensureDefaultNiches, rescoreAll, upsertProduct, fillMissingImages, fetchOgImage, DEFAULT_NICHES };
+module.exports = { runResearch, runDailyClaude, lastDailyRun, dailyEnabled, DAILY_MODEL, isRunning, isDailyRunning: () => dailyRunning, canResearch, engineLabel, ensureDefaultNiches, rescoreAll, upsertProduct, fillMissingImages, fetchOgImage, DEFAULT_NICHES };
