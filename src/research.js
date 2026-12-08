@@ -52,7 +52,7 @@ ${knownUrls.slice(0, 40).join('\n') || '(aucun)'}
 
 RÈGLES STRICTES :
 - L'URL produit DOIT venir de tes résultats de recherche, jamais inventée. Préfère une fiche directe (amazon /dp/, aliexpress /item/, alibaba /product-detail/, walmart /ip/…).
-- image_url : une URL d'image du produit vue dans les résultats (m.media-amazon.com, ae-pic, i5.walmartimages…) ou null.
+- image_url : IMPORTANT, l'app n'a pas d'autre moyen d'obtenir la photo. Donne l'URL directe d'une image du produit (.jpg/.png/.webp) vue dans les résultats (m.media-amazon.com/images/I/…, ae-pic-a1.aliexpress-media.com, i5.walmartimages.com, s.alicdn.com…). Null seulement si aucune n'apparaît.
 - video_url : une vidéo YouTube ou TikTok qui montre CE concept (unboxing, démo) trouvée dans les résultats, ou null.
 - Prix conseillés en dinars algériens (estimation de positionnement).
 

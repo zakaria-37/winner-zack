@@ -138,8 +138,17 @@ async function start() {
   const port = process.env.PORT || 3000;
   app.listen(port, () => console.log(`Winner-Zack sur http://localhost:${port}`));
 
-  // Veille automatique quotidienne à 6h (heure d'Alger)
-  cron.schedule(process.env.CRON_SCHEDULE || '0 6 * * *', () => R.runResearch({ trigger: 'automatique' }), { timezone: 'Africa/Algiers' });
+  // Veille automatique (CRON_SCHEDULE, ex. « */5 * * * * » = toutes les 5 min ; défaut : chaque jour à 6h, heure d'Alger)
+  cron.schedule(process.env.CRON_SCHEDULE || '0 6 * * *', async () => {
+    if (!process.env.ANTHROPIC_API_KEY || R.isRunning()) return;
+    await R.runResearch({ trigger: 'automatique' }).catch(console.error);
+    R.fillMissingImages().catch(() => {});
+  }, { timezone: 'Africa/Algiers' });
+
+  // Garder le serveur gratuit éveillé (KEEP_AWAKE=1) : Render l'endort après 15 min sans visite.
+  if (process.env.KEEP_AWAKE === '1' && process.env.RENDER_EXTERNAL_URL) {
+    setInterval(() => fetch(`${process.env.RENDER_EXTERNAL_URL}/healthz`).catch(() => {}), 4 * 60e3);
+  }
   // Au réveil : si la dernière veille date de plus de 20 h, on relance
   setTimeout(async () => {
     try {
