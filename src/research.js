@@ -29,35 +29,98 @@ async function ensureDefaultNiches() {
   }
 }
 
-// Choisit les niches à fouiller : les suivies d'abord (selon le poids appris), puis rotation.
-async function pickNiches(force) {
-  if (force) return [force];
-  const rows = await q('SELECT * FROM niches ORDER BY followed DESC, weight DESC');
-  const followed = rows.filter(r => r.followed).slice(0, Math.ceil(NICHES_PER_RUN / 2));
-  const rest = rows
-    .filter(r => !followed.includes(r))
-    .sort((a, b) => new Date(a.last_searched || 0) - new Date(b.last_searched || 0));
-  return [...followed, ...rest].slice(0, NICHES_PER_RUN).map(r => r.name);
+// Marchés du monde fouillés à tour de rôle (un par veille).
+const MARKETS = [
+  { name: 'États-Unis', sources: 'Amazon.com (Best Sellers, Movers & Shakers, « X+ bought in past month »), Walmart, Target, TikTok Shop US' },
+  { name: 'Chine / fournisseurs', sources: 'AliExpress (Best Sellers, Choice, « X sold »), Alibaba (Top ranking, « hot selling »), 1688, Temu' },
+  { name: 'TikTok et réseaux sociaux', sources: 'TikTok Creative Center (Top Products), #TikTokMadeMeBuyIt, Instagram Reels, YouTube Shorts, Pinterest Trends' },
+  { name: 'Europe', sources: 'Amazon.fr / .de / .co.uk / .es / .it (Meilleures ventes), Cdiscount, Zalando, Shein EU' },
+  { name: 'Moyen-Orient et Afrique du Nord', sources: 'Amazon.ae / .sa / .eg, Noon, Jumia, Ouedkniss, Shein Arabia, Namshi' },
+  { name: 'Asie', sources: 'Shopee, Lazada, Rakuten, Amazon.co.jp, Coupang, Taobao' },
+];
+
+// Toutes les N veilles, une veille « découverte » cherche de NOUVELLES niches qui montent dans le monde.
+const DISCOVERY_EVERY = parseInt(process.env.DISCOVERY_EVERY || '6', 10);
+
+async function runCount() {
+  return (await q('SELECT COUNT(*)::int AS c FROM runs'))[0].c;
 }
 
-function buildPrompt(niche, keywords, knownUrls) {
-  return `Tu fais une veille pour un fabricant algérien de bagagerie qui copie le CONCEPT (jamais la marque) des produits gagnants mondiaux.
+// Choisit les niches à fouiller : en alternance une niche suivie (selon le poids appris)
+// et la niche la moins récemment fouillée, pour que toutes y passent.
+async function pickNiches(force, runIndex = 0) {
+  if (force) return [force];
+  const rows = await q('SELECT * FROM niches');
+  const byAge = (a, b) => new Date(a.last_searched || 0) - new Date(b.last_searched || 0);
+  const followed = rows.filter(r => r.followed).sort(byAge);
+  const out = [];
+  if (followed.length && runIndex % 2 === 0) out.push(followed[0]);
+  for (const r of [...rows].sort(byAge)) {
+    if (out.length >= NICHES_PER_RUN) break;
+    if (!out.includes(r)) out.push(r);
+  }
+  return out.map(r => r.name);
+}
 
-Niche à fouiller : « ${niche} »${keywords ? `\nMots-clés appris (produits suivis par l'utilisateur) : ${keywords}` : ''}
+const DEEP_METHOD = `MÉTHODE DE RECHERCHE PROFONDE (fais des recherches séparées pour chaque étape) :
+1. Classements : trouve les listes de meilleures ventes et de produits qui montent (Best Sellers, Movers & Shakers, Top ranking, Top products) sur les sources du marché.
+2. Preuves : pour chaque candidat, va chercher la fiche produit et relève une preuve de ventes CHIFFRÉE (« X+ bought in past month », rang Best Seller, « 10,000+ sold », nombre d'avis, vues TikTok).
+3. Viralité : cherche des vidéos TikTok / YouTube / Reels du même concept (vues, « viral », « TikTok made me buy it »).
+4. Fabrication : cherche le même concept sur AliExpress / Alibaba pour estimer le prix fournisseur et la difficulté de fabrication.
+Garde seulement les produits MULTIFONCTION avec une vraie preuve de ventes. Priorise ceux qui montent en ce moment.`;
 
-Cherche en profondeur (plusieurs recherches séparées) sur Amazon (pages produit et best-sellers), AliExpress, Alibaba, Walmart, Temu, Shein, TikTok Shop et articles « viral TikTok ». Trouve jusqu'à 6 produits multifonction avec une PREUVE DE VENTES chiffrée (« X+ bought in past month », « Best Seller », « 10,000+ sold », vues TikTok, etc.). Priorise ceux qui montent.
-
-Déjà connus (ne pas répéter sauf si la preuve de ventes a changé) :
-${knownUrls.slice(0, 40).join('\n') || '(aucun)'}
-
-RÈGLES STRICTES :
+const RULES = `RÈGLES STRICTES :
 - L'URL produit DOIT venir de tes résultats de recherche, jamais inventée. Préfère une fiche directe (amazon /dp/, aliexpress /item/, alibaba /product-detail/, walmart /ip/…).
 - image_url : IMPORTANT, l'app n'a pas d'autre moyen d'obtenir la photo. Donne l'URL directe d'une image du produit (.jpg/.png/.webp) vue dans les résultats (m.media-amazon.com/images/I/…, ae-pic-a1.aliexpress-media.com, i5.walmartimages.com, s.alicdn.com…). Null seulement si aucune n'apparaît.
 - video_url : une vidéo YouTube ou TikTok qui montre CE concept (unboxing, démo) trouvée dans les résultats, ou null.
-- Prix conseillés en dinars algériens (estimation de positionnement).
+- Prix conseillés en dinars algériens (estimation de positionnement).`;
+
+const FORMAT = '{"name","url","platform","sales_proof","price","functions","material","difficulty":"facile|moyen|difficile","price_da":nombre,"wholesale_da":nombre,"image_url","video_url","keywords":"3-6 mots-clés anglais"';
+
+function knownList(knownUrls) {
+  return knownUrls.slice(0, 40).join('\n') || '(aucun)';
+}
+
+function buildPrompt(niche, keywords, knownUrls, market) {
+  return `Tu fais une veille mondiale pour un fabricant algérien de bagagerie qui copie le CONCEPT (jamais la marque) des produits gagnants (« winners »).
+
+Niche à fouiller : « ${niche} »${keywords ? `\nMots-clés appris (produits suivis par l'utilisateur) : ${keywords}` : ''}
+Marché prioritaire de cette veille : ${market.name} — sources : ${market.sources}.
+(Tu peux compléter avec d'autres marchés si un produit y explose.)
+
+${DEEP_METHOD}
+
+Trouve jusqu'à 8 produits.
+
+Déjà connus (ne pas répéter sauf si la preuve de ventes a changé) :
+${knownList(knownUrls)}
+
+${RULES}
 
 Réponds UNIQUEMENT avec un bloc <json>[...]</json> : un tableau d'objets
-{"name","url","platform","sales_proof","price","functions","material","difficulty":"facile|moyen|difficile","price_da":nombre,"wholesale_da":nombre,"image_url","video_url","keywords":"3-6 mots-clés anglais"}`;
+${FORMAT}}`;
+}
+
+// Veille « découverte » : trouver des concepts de bagagerie qui explosent et qui ne sont dans AUCUNE niche connue.
+function buildDiscoveryPrompt(niches, knownUrls, market) {
+  return `Tu fais une veille mondiale pour un fabricant algérien de bagagerie (sacs, sacs à dos, valises, trousses, organiseurs, accessoires de transport) qui copie le CONCEPT (jamais la marque) des produits gagnants.
+
+MISSION : DÉCOUVRIR de nouveaux produits winners de bagagerie MULTIFONCTION qui montent en ce moment dans le monde et qui n'entrent dans AUCUNE de ces niches déjà suivies :
+${niches.map(n => `- ${n}`).join('\n')}
+
+Marché prioritaire : ${market.name} — sources : ${market.sources}. Regarde aussi les tendances mondiales (TikTok viral, Amazon Movers & Shakers, AliExpress hot products, Google Trends).
+
+${DEEP_METHOD}
+
+Trouve jusqu'à 8 produits. Pour chacun, donne aussi "niche" : un nom de niche court en français (ex. « sac banane running avec gourde »).
+
+Déjà connus (ne pas répéter) :
+${knownList(knownUrls)}
+
+${RULES}
+
+Réponds UNIQUEMENT avec un bloc <json>[...]</json> : un tableau d'objets
+${FORMAT},"niche"}`;
 }
 
 async function callClaude(prompt) {
@@ -210,24 +273,46 @@ async function upsertProduct(raw, niche, { fetchImage = true } = {}) {
 async function runResearch({ trigger = 'manuel', niche = null } = {}) {
   if (running) return { status: 'déjà en cours' };
   running = true;
+  const runIndex = await runCount();
   const run = (await q('INSERT INTO runs(trigger) VALUES($1) RETURNING id', [trigger]))[0];
   let found = 0, added = 0;
   const errors = [];
   try {
-    if (niche) await q('INSERT INTO niches(name, followed, weight) VALUES($1, TRUE, 2) ON CONFLICT (name) DO UPDATE SET followed=TRUE', [niche]);
-    const niches = await pickNiches(niche);
-    await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, niches.join(' | ')]);
+    // Décalage d'un cran à chaque tour complet : la découverte et les niches suivies passent par tous les marchés.
+    const market = MARKETS[(runIndex + Math.floor(runIndex / MARKETS.length)) % MARKETS.length];
     const known = (await q('SELECT url FROM products ORDER BY last_seen DESC LIMIT 60')).map(r => r.url);
-    for (const n of niches) {
+    const discovery = !niche && DISCOVERY_EVERY > 0 && runIndex % DISCOVERY_EVERY === DISCOVERY_EVERY - 1;
+
+    if (discovery) {
+      // Veille découverte : nouvelles niches qui montent dans le monde.
+      await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, `🔎 découverte · ${market.name}`]);
       try {
-        const kw = (await q('SELECT keywords FROM niches WHERE name=$1', [n]))[0]?.keywords || '';
-        const text = await callClaude(buildPrompt(n, kw, known));
-        const items = extractJson(text);
+        const all = (await q('SELECT name FROM niches')).map(r => r.name);
+        const items = extractJson(await callClaude(buildDiscoveryPrompt(all, known, market)));
         found += items.length;
-        for (const it of items) if ((await upsertProduct(it, n)).added) added++;
-        await q('UPDATE niches SET last_searched=NOW() WHERE name=$1', [n]);
+        for (const it of items) {
+          const n = String(it.niche || 'nouvelles tendances').slice(0, 120);
+          await q('INSERT INTO niches(name) VALUES($1) ON CONFLICT (name) DO NOTHING', [n]);
+          if ((await upsertProduct(it, n)).added) added++;
+        }
       } catch (e) {
-        errors.push(`${n}: ${e.message}`);
+        errors.push(`découverte: ${e.message}`);
+      }
+    } else {
+      if (niche) await q('INSERT INTO niches(name, followed, weight) VALUES($1, TRUE, 2) ON CONFLICT (name) DO UPDATE SET followed=TRUE', [niche]);
+      const niches = await pickNiches(niche, runIndex);
+      await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, `${niches.join(' | ')} · ${market.name}`]);
+      for (const n of niches) {
+        try {
+          const kw = (await q('SELECT keywords FROM niches WHERE name=$1', [n]))[0]?.keywords || '';
+          const text = await callClaude(buildPrompt(n, kw, known, market));
+          const items = extractJson(text);
+          found += items.length;
+          for (const it of items) if ((await upsertProduct(it, n)).added) added++;
+          await q('UPDATE niches SET last_searched=NOW() WHERE name=$1', [n]);
+        } catch (e) {
+          errors.push(`${n}: ${e.message}`);
+        }
       }
     }
     await rescoreAll();
