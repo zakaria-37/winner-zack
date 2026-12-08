@@ -68,9 +68,19 @@ function toList(x) {
   return [];
 }
 
-// Recherche de produits triés par ventes récentes (LAST_VOLUME_DESC).
-async function searchProducts(keywords, { page = 1, pageSize = 50, sort = 'LAST_VOLUME_DESC' } = {}) {
-  const data = await call('aliexpress.affiliate.product.query', {
+function productsOf(data) {
+  const r = respResult(data);
+  if (!r) return [];
+  if (r.resp_code && String(r.resp_code) !== '200') {
+    // Aucun résultat pour ces mots-clés / ces identifiants
+    if (/no ?data|not ?found|empty|no ?result/i.test(r.resp_msg || '')) return [];
+    throw new Error(`AliExpress resp_code ${r.resp_code} ${r.resp_msg || ''}`.trim());
+  }
+  return toList(r.result && r.result.products).map(normalize);
+}
+
+function listParams(keywords, { page = 1, pageSize = 50, sort = 'LAST_VOLUME_DESC' } = {}) {
+  return {
     keywords,
     sort,
     page_no: page,
@@ -80,15 +90,35 @@ async function searchProducts(keywords, { page = 1, pageSize = 50, sort = 'LAST_
     platform_product_type: 'ALL',
     tracking_id: process.env.AE_TRACKING_ID,
     ship_to_country: process.env.AE_SHIP_TO || undefined,
-  });
-  const r = respResult(data);
-  if (!r) return [];
-  if (r.resp_code && String(r.resp_code) !== '200') {
-    // 405 et équivalents = aucun résultat pour ces mots-clés
-    if (/no ?data|not ?found|empty/i.test(r.resp_msg || '')) return [];
-    throw new Error(`AliExpress resp_code ${r.resp_code} ${r.resp_msg || ''}`.trim());
-  }
-  return toList(r.result && r.result.products).map(normalize);
+  };
+}
+
+// Recherche de produits triés par ventes récentes (LAST_VOLUME_DESC).
+async function searchProducts(keywords, opts = {}) {
+  return productsOf(await call('aliexpress.affiliate.product.query', listParams(keywords, opts)));
+}
+
+// Produits « chauds » (sélection AliExpress des meilleures ventes / commissions), même format.
+async function hotProducts(keywords, opts = {}) {
+  return productsOf(await call('aliexpress.affiliate.hotproduct.query', listParams(keywords, opts)));
+}
+
+// Relit des produits déjà connus (ventes récentes à jour). ids : identifiants AliExpress.
+async function productDetails(ids) {
+  if (!ids.length) return [];
+  return productsOf(await call('aliexpress.affiliate.productdetail.get', {
+    product_ids: ids.join(','),
+    target_currency: 'USD',
+    target_language: 'EN',
+    tracking_id: process.env.AE_TRACKING_ID,
+    country: process.env.AE_SHIP_TO || undefined,
+  }));
+}
+
+// Identifiant AliExpress à partir d'une URL de fiche (/item/123.html).
+function idFromUrl(url = '') {
+  const m = String(url).match(/aliexpress\.[a-z.]+\/item\/(\d+)\.html/i);
+  return m ? m[1] : null;
 }
 
 function normalize(p) {
@@ -107,4 +137,4 @@ function normalize(p) {
   };
 }
 
-module.exports = { isConfigured, sign, call, searchProducts, normalize };
+module.exports = { isConfigured, sign, call, searchProducts, hotProducts, productDetails, idFromUrl, normalize };

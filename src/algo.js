@@ -69,7 +69,8 @@ function analyzeTitle(title = '') {
 
 const STOP = new Set(('a an and or the for with of to in on by from at as new hot 2024 2025 2026 2027 women men woman man ' +
   'ladies girls boys kids unisex female male fashion style styles casual cute large small big mini pcs pc set 1pc ' +
-  'portable outdoor travel bag bags color colors black white pink blue red green brown grey gray khaki').split(' '));
+  'portable outdoor travel bag bags color colors black white pink blue red green brown grey gray khaki ' +
+  'model models product products item items quality high best top sale selling hot newest brand original free shipping').split(' '));
 
 function words(title) {
   return title.toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').split(/\s+/).filter(w => w.length > 2 && !STOP.has(w) && !/^\d+$/.test(w));

@@ -25,6 +25,12 @@ services:
         value: "0"
       - key: MIN_VOLUME
         value: "100"
+      - key: AE_QUERIES_PER_RUN
+        value: "3"
+      - key: AE_PAGES_PER_QUERY
+        value: "2"
+      - key: AE_REFRESH_PER_RUN
+        value: "40"
       - key: APP_PASSWORD
         sync: false
       - key: CRON_KEY

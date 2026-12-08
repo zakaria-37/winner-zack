@@ -18,6 +18,9 @@ Application mobile (PWA) de veille des produits **winners** mondiaux de bagageri
 | `AE_TRACKING_ID` | Tracking ID AliExpress Portals (facultatif) |
 | `MIN_VOLUME` | Ventes récentes minimum pour garder un produit (défaut 100) |
 | `MIN_FEATURES` | Fonctions détectées minimum (défaut 1) |
+| `AE_QUERIES_PER_RUN` | Requêtes AliExpress par niche et par veille (défaut 3) |
+| `AE_PAGES_PER_QUERY` | Pages de 50 produits par requête (défaut 2 ; les pages 3-4 sont lues un tour sur deux) |
+| `AE_REFRESH_PER_RUN` | Produits déjà connus relus à chaque veille pour suivre leurs ventes (défaut 40) |
 | `RETAIL_DA_PER_USD` / `WHOLESALE_DA_PER_USD` | Estimation des prix en dinars à partir du prix AliExpress (défaut 260 / 160) |
 | `ANTHROPIC_API_KEY` + `USE_CLAUDE=1` | Facultatif : ajoute la recherche par Claude en plus des algorithmes |
 | `APP_PASSWORD` | Mot de passe de l'app (recommandé) |
@@ -31,11 +34,11 @@ Application mobile (PWA) de veille des produits **winners** mondiaux de bagageri
 
 ## Moteur sans IA (par défaut)
 
-À chaque veille, l'app interroge l'API AliExpress (`aliexpress.affiliate.product.query`, tri par ventes récentes) avec les mots-clés de la niche (appris de vos ★ ou fournis au départ), puis :
+À chaque veille, l'app interroge l'API AliExpress (`aliexpress.affiliate.product.query`, tri par ventes récentes) avec 3 requêtes × 2 pages pour une niche (jusqu'à 300 produits lus ; mots-clés appris de vos ★ ou fournis au départ), relit les produits déjà connus (`aliexpress.affiliate.productdetail.get`) pour suivre leurs ventes, puis :
 - garde les sacs (catégorie ou mots du titre) avec assez de ventes récentes ;
 - détecte les fonctions dans le titre (compartiment chaussures, poche humide, USB, antivol, isotherme, 3-en-1…), la matière et la difficulté de fabrication ;
-- estime les prix en dinars ; suit l'évolution des ventes d'une veille à l'autre (tendance) ;
-- toutes les `DISCOVERY_EVERY` veilles, cherche large et crée des niches « tendance : … » à partir des expressions qui reviennent dans les produits qui se vendent le plus.
+- estime les prix en dinars ; calcule la tendance sur ~24 h (ventes d'aujourd'hui contre celles d'il y a au moins 20 h ; historique : un point par heure) ;
+- toutes les `DISCOVERY_EVERY` veilles, cherche large (produits chauds `aliexpress.affiliate.hotproduct.query` + recherche) et crée des niches « tendance : … » à partir des expressions qui reviennent dans les produits qui se vendent le plus.
 
 ## Recherche profonde avec Claude (option `USE_CLAUDE=1`)
 

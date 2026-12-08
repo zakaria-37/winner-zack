@@ -248,13 +248,25 @@ async function upsertProduct(raw, niche, { fetchImage = true } = {}) {
   const w = await nicheWeight(niche);
 
   if (existing) {
-    const trend = S.trendOf(existing.sales_count, sales);
-    const p = { ...existing, sales_count: sales || existing.sales_count, sales_proof: raw.sales_proof || existing.sales_proof, trend, seen_count: existing.seen_count + 1, image_url: image, video_url: video, link_kind: kind, platform };
+    const now = sales || existing.sales_count;
+    // Tendance sur ~24 h : comparer à l'observation d'au moins 20 h, sinon à la toute première
+    // (si elle a plus d'une heure). Avec une veille toutes les 5 min, comparer à la dernière
+    // observation donnerait toujours ~0 et effacerait la vraie tendance.
+    const dayAgo = new Date(Date.now() - 20 * 3600e3);
+    const hourAgo = new Date(Date.now() - 3600e3);
+    const ref = (await q('SELECT sales_count, at FROM snapshots WHERE product_id=$1 AND at <= $2 ORDER BY at DESC LIMIT 1', [existing.id, dayAgo]))[0]
+      || (await q('SELECT sales_count, at FROM snapshots WHERE product_id=$1 AND at <= $2 ORDER BY at ASC LIMIT 1', [existing.id, hourAgo]))[0];
+    const trend = ref ? S.trendOf(ref.sales_count, now) : existing.trend || 0;
+    const p = { ...existing, sales_count: now, sales_proof: raw.sales_proof || existing.sales_proof, trend, seen_count: existing.seen_count + 1, image_url: image, video_url: video, link_kind: kind, platform };
     const score = S.computeScore(p, w);
     await q(`UPDATE products SET sales_proof=$2, sales_count=$3, prev_sales=$4, trend=$5, seen_count=seen_count+1,
       image_url=$6, video_url=$7, price=COALESCE($8, price), score=$9, last_seen=NOW() WHERE id=$1`,
-      [existing.id, p.sales_proof, p.sales_count, existing.sales_count, trend, image, video, raw.price || null, score]);
-    await q('INSERT INTO snapshots(product_id, sales_count, score) VALUES($1,$2,$3)', [existing.id, p.sales_count, score]);
+      [existing.id, p.sales_proof, p.sales_count, ref ? ref.sales_count : existing.prev_sales, trend, image, video, raw.price || null, score]);
+    // Historique : au plus un point par heure et par produit
+    const last = (await q('SELECT sales_count, at FROM snapshots WHERE product_id=$1 ORDER BY at DESC LIMIT 1', [existing.id]))[0];
+    if (!last || new Date(last.at) <= hourAgo) {
+      await q('INSERT INTO snapshots(product_id, sales_count, score) VALUES($1,$2,$3)', [existing.id, p.sales_count, score]);
+    }
     return { added: false };
   }
   const p = {
@@ -276,35 +288,88 @@ async function upsertProduct(raw, niche, { fetchImage = true } = {}) {
 const MIN_VOLUME = parseInt(process.env.MIN_VOLUME || '100', 10);       // ventes récentes minimum
 const MIN_FEATURES = parseInt(process.env.MIN_FEATURES || '1', 10);     // fonctions détectées minimum
 const MAX_PER_QUERY = parseInt(process.env.MAX_PER_QUERY || '12', 10);  // produits gardés par requête
+const AE_QUERIES = parseInt(process.env.AE_QUERIES_PER_RUN || '3', 10); // requêtes par niche et par veille
+const AE_PAGES = parseInt(process.env.AE_PAGES_PER_QUERY || '2', 10);   // pages (50 produits) par requête
+const AE_REFRESH = parseInt(process.env.AE_REFRESH_PER_RUN || '40', 10); // produits connus relus par veille
 
 const useClaude = () => !!process.env.ANTHROPIC_API_KEY && process.env.USE_CLAUDE === '1';
 const useAlgo = () => AE.isConfigured();
 const canResearch = () => useAlgo() || useClaude();
 const engineLabel = () => [useAlgo() && 'AliExpress + algorithmes', useClaude() && 'Claude'].filter(Boolean).join(' + ') || 'aucun';
 
+// Garde les sacs multifonction qui se vendent, sans doublon, triés par ventes récentes.
+function pickWinners(items, limit) {
+  const seen = new Set();
+  return items
+    .filter(it => it.url && it.title && it.volume >= MIN_VOLUME && A.isBagProduct(it))
+    .filter(it => (seen.has(it.id || it.url) ? false : seen.add(it.id || it.url)))
+    .map(it => ({ it, raw: A.toRawProduct(it) }))
+    .filter(x => x.raw._multi >= MIN_FEATURES)
+    .sort((a, b) => b.it.volume - a.it.volume)
+    .slice(0, limit);
+}
+
+// Une niche : plusieurs requêtes × plusieurs pages ; les pages profondes alternent d'un tour à l'autre.
 async function algoNiche(name, runIndex) {
   const row = (await q('SELECT * FROM niches WHERE name=$1', [name]))[0] || { name, keywords: '' };
   const queries = A.queriesForNiche(row);
   const step = Math.floor(runIndex / 2);
-  const query = queries[step % queries.length];
-  const page = 1 + (Math.floor(step / queries.length) % 3);
-  const items = await AE.searchProducts(query, { page });
-  const picked = items
-    .filter(it => it.url && it.title && it.volume >= MIN_VOLUME && A.isBagProduct(it))
-    .map(it => ({ it, raw: A.toRawProduct(it) }))
-    .filter(x => x.raw._multi >= MIN_FEATURES)
-    .sort((a, b) => b.it.volume - a.it.volume)
-    .slice(0, MAX_PER_QUERY);
+  const chosen = [];
+  for (let i = 0; i < Math.min(AE_QUERIES, queries.length); i++) chosen.push(queries[(step + i) % queries.length]);
+  const pageStart = 1 + (Math.floor(step / queries.length) % 2) * AE_PAGES; // pages 1-2 puis 3-4…
+  const items = [];
+  const errors = [];
+  for (const query of chosen) {
+    for (let page = pageStart; page < pageStart + AE_PAGES; page++) {
+      try {
+        const got = await AE.searchProducts(query, { page });
+        items.push(...got);
+        if (got.length < 50) break; // plus de pages
+      } catch (e) { errors.push(`« ${query} » p.${page}: ${e.message}`); }
+    }
+  }
+  const picked = pickWinners(items, MAX_PER_QUERY * chosen.length);
   let added = 0;
   for (const { raw } of picked) if ((await upsertProduct(raw, name, { fetchImage: false })).added) added++;
-  return { found: picked.length, added, label: `« ${query} » p.${page}` };
+  if (!items.length && errors.length) throw new Error(errors.join(' ; '));
+  return { found: picked.length, added, scanned: items.length, errors,
+    label: `${chosen.map(c => `« ${c} »`).join(', ')} p.${pageStart}-${pageStart + AE_PAGES - 1} (${items.length} lus)` };
+}
+
+// Relit les produits AliExpress déjà connus (les moins récemment vus d'abord, les suivis en priorité)
+// pour suivre leurs ventes même s'ils ne ressortent pas dans les recherches.
+async function refreshKnown() {
+  if (AE_REFRESH <= 0) return { refreshed: 0 };
+  const rows = await q(`SELECT id, url, niche FROM products WHERE platform='aliexpress' AND hidden=FALSE AND last_seen < $2
+    ORDER BY followed DESC, last_seen ASC LIMIT $1`, [AE_REFRESH, new Date(Date.now() - 30 * 60e3)]);
+  const byId = new Map();
+  for (const r of rows) { const id = AE.idFromUrl(r.url); if (id) byId.set(id, r); }
+  const ids = [...byId.keys()];
+  let refreshed = 0;
+  for (let i = 0; i < ids.length; i += 20) {
+    const details = await AE.productDetails(ids.slice(i, i + 20));
+    for (const it of details) {
+      const row = byId.get(it.id) || byId.get(AE.idFromUrl(it.url));
+      if (!row || !it.url || !it.title) continue;
+      await upsertProduct(A.toRawProduct(it), row.niche, { fetchImage: false });
+      refreshed++;
+    }
+  }
+  return { refreshed };
 }
 
 async function algoDiscovery(runIndex) {
   const cycle = DISCOVERY_EVERY > 0 ? Math.floor(runIndex / DISCOVERY_EVERY) : runIndex;
   const query = A.DISCOVERY_QUERIES[cycle % A.DISCOVERY_QUERIES.length];
-  const items = (await AE.searchProducts(query, { page: 1 }))
-    .filter(it => it.url && it.title && it.volume >= MIN_VOLUME && A.isBagProduct(it));
+  const all = [];
+  for (const fn of [AE.hotProducts, AE.searchProducts]) {
+    for (let page = 1; page <= AE_PAGES; page++) {
+      try { all.push(...await fn(query, { page })); } catch (e) { /* une source peut échouer, on garde l'autre */ }
+    }
+  }
+  const seen = new Set();
+  const items = all.filter(it => it.url && it.title && it.volume >= MIN_VOLUME && A.isBagProduct(it))
+    .filter(it => (seen.has(it.id || it.url) ? false : seen.add(it.id || it.url)));
   const niches = await q('SELECT name, keywords FROM niches');
   const knownText = [...niches.map(n => `${n.name} ${n.keywords || ''}`), ...Object.values(A.NICHE_QUERIES).flat()].join(' | ');
   const phrases = A.discoverPhrases(items, knownText);
@@ -313,13 +378,14 @@ async function algoDiscovery(runIndex) {
     const name = `tendance : ${phrase}`;
     await q('INSERT INTO niches(name, keywords) VALUES($1, $2) ON CONFLICT (name) DO NOTHING', [name, phrase]);
     const words = phrase.split(' ');
-    const matches = items.filter(it => words.every(w => it.title.toLowerCase().includes(w))).slice(0, MAX_PER_QUERY);
+    const matches = items.filter(it => words.every(w => it.title.toLowerCase().includes(w)))
+      .sort((a, b) => b.volume - a.volume).slice(0, MAX_PER_QUERY);
     for (const it of matches) {
       found++;
       if ((await upsertProduct(A.toRawProduct(it), name, { fetchImage: false })).added) added++;
     }
   }
-  return { found, added, label: `« ${query} » → ${phrases.length ? phrases.join(', ') : 'aucune nouvelle niche'}` };
+  return { found, added, label: `« ${query} » (${items.length} lus, produits chauds inclus) → ${phrases.length ? phrases.join(', ') : 'aucune nouvelle niche'}` };
 }
 
 async function runResearch({ trigger = 'manuel', niche = null } = {}) {
@@ -366,6 +432,7 @@ async function runResearch({ trigger = 'manuel', niche = null } = {}) {
           try {
             const r = await algoNiche(n, runIndex);
             found += r.found; added += r.added; labels.push(`${n} · AliExpress ${r.label}`);
+            if (r.errors.length) errors.push(...r.errors.map(x => `${n}: ${x}`));
           } catch (e) { errors.push(`${n} (AliExpress): ${e.message}`); }
         }
         if (useClaude()) {
@@ -379,6 +446,12 @@ async function runResearch({ trigger = 'manuel', niche = null } = {}) {
         }
         await q('UPDATE niches SET last_searched=NOW() WHERE name=$1', [n]);
       }
+    }
+    if (useAlgo()) {
+      try {
+        const r = await refreshKnown();
+        if (r.refreshed) labels.push(`↻ ${r.refreshed} produits relus`);
+      } catch (e) { errors.push(`relecture AliExpress: ${e.message}`); }
     }
     await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, labels.join(' | ')]);
     await rescoreAll();
