@@ -179,11 +179,11 @@ async function renderResearch() {
   view.innerHTML = `
     <div class="hero">
       <h2>Recherche profonde</h2>
-      <p>Fouille Amazon, AliExpress, Alibaba, Walmart, Temu, Shein et TikTok, en commençant par vos niches suivies. Chaque produit reçoit un score calculé ici (ventes, plateforme, tendance, vos préférences, faisabilité).</p>
+      <p>Fouille le monde entier, un marché à chaque veille : États-Unis, Chine / fournisseurs, TikTok et réseaux, Europe, Moyen-Orient et Afrique du Nord, Asie. En alternance avec vos niches suivies. Chaque produit reçoit un score calculé ici (ventes, plateforme, tendance, vos préférences, faisabilité).</p>
       ${me.research ? '' : '<p class="err">Clé ANTHROPIC_API_KEY absente sur le serveur : ajoutez-la dans Render → Environment.</p>'}
       <button class="btn primary block" id="runAll" ${running || !me.research ? 'disabled' : ''}>${running ? 'Recherche en cours…' : '🚀 Lancer la veille'}</button>
       <div class="add-row" style="margin-top:10px"><input class="search" id="nicheQ" placeholder="Ou une niche précise : sac à dos enfant…"><button class="btn" id="runNiche" ${running || !me.research ? 'disabled' : ''}>Go</button></div>
-      <p class="muted">Veille automatique chaque jour à 6 h (heure d’Alger).</p>
+      <p class="muted">Veille automatique ${esc(me.schedule || 'chaque jour à 6 h (heure d’Alger)')}${me.discoveryEvery > 0 ? ` · découverte de nouvelles niches toutes les ${me.discoveryEvery} veilles` : ''}${me.research ? '' : ' — en pause tant que la clé manque'}.</p>
     </div>
     <div class="section-title"><h2>Historique</h2></div>
     ${runs.length ? runs.map(r => `<div class="run"><div><b>${new Date(r.started_at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}</b> · ${esc(r.trigger)}<br><span class="muted">${esc(r.niches || '')}</span>${r.message ? `<div class="err">${esc(r.message)}</div>` : ''}</div>

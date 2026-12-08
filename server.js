@@ -23,7 +23,27 @@ function auth(req, res, next) {
 
 app.get('/healthz', (_req, res) => res.send('ok'));
 
-app.get('/api/me', auth, (_req, res) => res.json({ ok: true, research: !!process.env.ANTHROPIC_API_KEY }));
+// Fréquence de la veille automatique, en clair pour l'app.
+function scheduleLabel(expr = process.env.CRON_SCHEDULE || '0 6 * * *') {
+  const f = expr.trim().split(/\s+/);
+  if (f.length === 5 && f.slice(2).every(x => x === '*')) {
+    const [min, hour] = f;
+    let m;
+    if ((m = min.match(/^\*\/(\d+)$/)) && hour === '*') return `toutes les ${m[1]} minutes`;
+    if (min === '*' && hour === '*') return 'chaque minute';
+    if (/^\d+$/.test(min) && (m = hour.match(/^\*\/(\d+)$/))) return `toutes les ${m[1]} heures`;
+    if (/^\d+$/.test(min) && hour === '*') return 'toutes les heures';
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour)) return `chaque jour à ${hour} h${min === '0' ? '' : String(min).padStart(2, '0')} (heure d’Alger)`;
+  }
+  return `selon « ${expr} »`;
+}
+
+app.get('/api/me', auth, (_req, res) => res.json({
+  ok: true,
+  research: !!process.env.ANTHROPIC_API_KEY,
+  schedule: scheduleLabel(),
+  discoveryEvery: parseInt(process.env.DISCOVERY_EVERY || '6', 10),
+}));
 
 // Liste des produits : tri, filtre niche, suivis, recherche texte
 app.get('/api/products', auth, async (req, res) => {
