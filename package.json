@@ -1,0 +1,23 @@
+{
+  "name": "winner-zack",
+  "version": "1.0.0",
+  "description": "Veille des produits winners de bagagerie multifonction (PWA)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "USE_MEMORY_DB=1 node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "compression": "^1.8.2",
+    "express": "^5.3.0",
+    "node-cron": "^4.6.0",
+    "pg": "^8.23.1",
+    "pg-mem": "^3.0.14"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
