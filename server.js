@@ -132,7 +132,7 @@ async function start() {
   await R.ensureDefaultNiches();
   const [{ c }] = await q('SELECT COUNT(*)::int AS c FROM products');
   if (c === 0) {
-    for (const p of seed) await R.upsertProduct(p, p.niche);
+    for (const p of seed) await R.upsertProduct(p, p.niche, { fetchImage: false });
     console.log(`[seed] ${seed.length} produits de départ`);
   }
   const port = process.env.PORT || 3000;
