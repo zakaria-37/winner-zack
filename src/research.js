@@ -1,6 +1,8 @@
-// Moteur de recherche profonde : Claude + recherche web, puis algorithmes locaux.
+// Moteur de veille : AliExpress + algorithmes locaux (sans IA) ; Claude en option (USE_CLAUDE=1).
 const { q } = require('./db');
 const S = require('./scoring');
+const A = require('./algo');
+const AE = require('./sources/aliexpress');
 
 const DEFAULT_NICHES = [
   'sac à dos convertible (tote / sac à dos / bandoulière)',
@@ -270,6 +272,56 @@ async function upsertProduct(raw, niche, { fetchImage = true } = {}) {
   return { added: true };
 }
 
+// ---------- Moteur SANS IA (AliExpress + algorithmes) ----------
+const MIN_VOLUME = parseInt(process.env.MIN_VOLUME || '100', 10);       // ventes récentes minimum
+const MIN_FEATURES = parseInt(process.env.MIN_FEATURES || '1', 10);     // fonctions détectées minimum
+const MAX_PER_QUERY = parseInt(process.env.MAX_PER_QUERY || '12', 10);  // produits gardés par requête
+
+const useClaude = () => !!process.env.ANTHROPIC_API_KEY && process.env.USE_CLAUDE === '1';
+const useAlgo = () => AE.isConfigured();
+const canResearch = () => useAlgo() || useClaude();
+const engineLabel = () => [useAlgo() && 'AliExpress + algorithmes', useClaude() && 'Claude'].filter(Boolean).join(' + ') || 'aucun';
+
+async function algoNiche(name, runIndex) {
+  const row = (await q('SELECT * FROM niches WHERE name=$1', [name]))[0] || { name, keywords: '' };
+  const queries = A.queriesForNiche(row);
+  const step = Math.floor(runIndex / 2);
+  const query = queries[step % queries.length];
+  const page = 1 + (Math.floor(step / queries.length) % 3);
+  const items = await AE.searchProducts(query, { page });
+  const picked = items
+    .filter(it => it.url && it.title && it.volume >= MIN_VOLUME && A.isBagProduct(it))
+    .map(it => ({ it, raw: A.toRawProduct(it) }))
+    .filter(x => x.raw._multi >= MIN_FEATURES)
+    .sort((a, b) => b.it.volume - a.it.volume)
+    .slice(0, MAX_PER_QUERY);
+  let added = 0;
+  for (const { raw } of picked) if ((await upsertProduct(raw, name, { fetchImage: false })).added) added++;
+  return { found: picked.length, added, label: `« ${query} » p.${page}` };
+}
+
+async function algoDiscovery(runIndex) {
+  const cycle = DISCOVERY_EVERY > 0 ? Math.floor(runIndex / DISCOVERY_EVERY) : runIndex;
+  const query = A.DISCOVERY_QUERIES[cycle % A.DISCOVERY_QUERIES.length];
+  const items = (await AE.searchProducts(query, { page: 1 }))
+    .filter(it => it.url && it.title && it.volume >= MIN_VOLUME && A.isBagProduct(it));
+  const niches = await q('SELECT name, keywords FROM niches');
+  const knownText = [...niches.map(n => `${n.name} ${n.keywords || ''}`), ...Object.values(A.NICHE_QUERIES).flat()].join(' | ');
+  const phrases = A.discoverPhrases(items, knownText);
+  let found = 0, added = 0;
+  for (const phrase of phrases) {
+    const name = `tendance : ${phrase}`;
+    await q('INSERT INTO niches(name, keywords) VALUES($1, $2) ON CONFLICT (name) DO NOTHING', [name, phrase]);
+    const words = phrase.split(' ');
+    const matches = items.filter(it => words.every(w => it.title.toLowerCase().includes(w))).slice(0, MAX_PER_QUERY);
+    for (const it of matches) {
+      found++;
+      if ((await upsertProduct(A.toRawProduct(it), name, { fetchImage: false })).added) added++;
+    }
+  }
+  return { found, added, label: `« ${query} » → ${phrases.length ? phrases.join(', ') : 'aucune nouvelle niche'}` };
+}
+
 async function runResearch({ trigger = 'manuel', niche = null } = {}) {
   if (running) return { status: 'déjà en cours' };
   running = true;
@@ -277,7 +329,9 @@ async function runResearch({ trigger = 'manuel', niche = null } = {}) {
   const run = (await q('INSERT INTO runs(trigger) VALUES($1) RETURNING id', [trigger]))[0];
   let found = 0, added = 0;
   const errors = [];
+  const labels = [];
   try {
+    if (!canResearch()) throw new Error('Aucun moteur : ajoutez AE_APP_KEY et AE_APP_SECRET (AliExpress) dans Render > Environment');
     // Décalage d'un cran à chaque tour complet : la découverte et les niches suivies passent par tous les marchés.
     const market = MARKETS[(runIndex + Math.floor(runIndex / MARKETS.length)) % MARKETS.length];
     const known = (await q('SELECT url FROM products ORDER BY last_seen DESC LIMIT 60')).map(r => r.url);
@@ -285,36 +339,48 @@ async function runResearch({ trigger = 'manuel', niche = null } = {}) {
 
     if (discovery) {
       // Veille découverte : nouvelles niches qui montent dans le monde.
-      await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, `🔎 découverte · ${market.name}`]);
-      try {
-        const all = (await q('SELECT name FROM niches')).map(r => r.name);
-        const items = extractJson(await callClaude(buildDiscoveryPrompt(all, known, market)));
-        found += items.length;
-        for (const it of items) {
-          const n = String(it.niche || 'nouvelles tendances').slice(0, 120);
-          await q('INSERT INTO niches(name) VALUES($1) ON CONFLICT (name) DO NOTHING', [n]);
-          if ((await upsertProduct(it, n)).added) added++;
-        }
-      } catch (e) {
-        errors.push(`découverte: ${e.message}`);
+      if (useAlgo()) {
+        try {
+          const r = await algoDiscovery(runIndex);
+          found += r.found; added += r.added; labels.push(`🔎 découverte AliExpress ${r.label}`);
+        } catch (e) { errors.push(`découverte AliExpress: ${e.message}`); }
+      }
+      if (useClaude()) {
+        labels.push(`🔎 découverte Claude · ${market.name}`);
+        try {
+          const all = (await q('SELECT name FROM niches')).map(r => r.name);
+          const items = extractJson(await callClaude(buildDiscoveryPrompt(all, known, market)));
+          found += items.length;
+          for (const it of items) {
+            const n = String(it.niche || 'nouvelles tendances').slice(0, 120);
+            await q('INSERT INTO niches(name) VALUES($1) ON CONFLICT (name) DO NOTHING', [n]);
+            if ((await upsertProduct(it, n)).added) added++;
+          }
+        } catch (e) { errors.push(`découverte Claude: ${e.message}`); }
       }
     } else {
       if (niche) await q('INSERT INTO niches(name, followed, weight) VALUES($1, TRUE, 2) ON CONFLICT (name) DO UPDATE SET followed=TRUE', [niche]);
       const niches = await pickNiches(niche, runIndex);
-      await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, `${niches.join(' | ')} · ${market.name}`]);
       for (const n of niches) {
-        try {
-          const kw = (await q('SELECT keywords FROM niches WHERE name=$1', [n]))[0]?.keywords || '';
-          const text = await callClaude(buildPrompt(n, kw, known, market));
-          const items = extractJson(text);
-          found += items.length;
-          for (const it of items) if ((await upsertProduct(it, n)).added) added++;
-          await q('UPDATE niches SET last_searched=NOW() WHERE name=$1', [n]);
-        } catch (e) {
-          errors.push(`${n}: ${e.message}`);
+        if (useAlgo()) {
+          try {
+            const r = await algoNiche(n, runIndex);
+            found += r.found; added += r.added; labels.push(`${n} · AliExpress ${r.label}`);
+          } catch (e) { errors.push(`${n} (AliExpress): ${e.message}`); }
         }
+        if (useClaude()) {
+          labels.push(`${n} · Claude ${market.name}`);
+          try {
+            const kw = (await q('SELECT keywords FROM niches WHERE name=$1', [n]))[0]?.keywords || '';
+            const items = extractJson(await callClaude(buildPrompt(n, kw, known, market)));
+            found += items.length;
+            for (const it of items) if ((await upsertProduct(it, n)).added) added++;
+          } catch (e) { errors.push(`${n} (Claude): ${e.message}`); }
+        }
+        await q('UPDATE niches SET last_searched=NOW() WHERE name=$1', [n]);
       }
     }
+    await q('UPDATE runs SET niches=$2 WHERE id=$1', [run.id, labels.join(' | ')]);
     await rescoreAll();
     await q(`UPDATE runs SET status=$2, finished_at=NOW(), found=$3, added=$4, message=$5 WHERE id=$1`,
       [run.id, errors.length && !found ? 'erreur' : 'ok', found, added, errors.join('\n') || null]);
@@ -346,4 +412,4 @@ async function fillMissingImages(limit = 10) {
   }
 }
 
-module.exports = { runResearch, isRunning, ensureDefaultNiches, rescoreAll, upsertProduct, fillMissingImages, fetchOgImage, DEFAULT_NICHES };
+module.exports = { runResearch, isRunning, canResearch, engineLabel, ensureDefaultNiches, rescoreAll, upsertProduct, fillMissingImages, fetchOgImage, DEFAULT_NICHES };

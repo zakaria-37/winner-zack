@@ -13,8 +13,18 @@ services:
         fromDatabase:
           name: winner-zack-db
           property: connectionString
+      - key: AE_APP_KEY
+        sync: false
+      - key: AE_APP_SECRET
+        sync: false
+      - key: AE_TRACKING_ID
+        sync: false
       - key: ANTHROPIC_API_KEY
         sync: false
+      - key: USE_CLAUDE
+        value: "0"
+      - key: MIN_VOLUME
+        value: "100"
       - key: APP_PASSWORD
         sync: false
       - key: CRON_KEY

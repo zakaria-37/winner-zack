@@ -40,7 +40,8 @@ function scheduleLabel(expr = process.env.CRON_SCHEDULE || '0 6 * * *') {
 
 app.get('/api/me', auth, (_req, res) => res.json({
   ok: true,
-  research: !!process.env.ANTHROPIC_API_KEY,
+  research: R.canResearch(),
+  engine: R.engineLabel(),
   schedule: scheduleLabel(),
   discoveryEvery: parseInt(process.env.DISCOVERY_EVERY || '6', 10),
 }));
@@ -160,7 +161,7 @@ async function start() {
 
   // Veille automatique (CRON_SCHEDULE, ex. « */5 * * * * » = toutes les 5 min ; défaut : chaque jour à 6h, heure d'Alger)
   cron.schedule(process.env.CRON_SCHEDULE || '0 6 * * *', async () => {
-    if (!process.env.ANTHROPIC_API_KEY || R.isRunning()) return;
+    if (!R.canResearch() || R.isRunning()) return;
     await R.runResearch({ trigger: 'automatique' }).catch(console.error);
     R.fillMissingImages().catch(() => {});
   }, { timezone: 'Africa/Algiers' });
@@ -173,7 +174,7 @@ async function start() {
   setTimeout(async () => {
     try {
       R.fillMissingImages().catch(() => {});
-      if (!process.env.ANTHROPIC_API_KEY) return;
+      if (!R.canResearch()) return;
       const last = (await q(`SELECT started_at FROM runs WHERE status='ok' ORDER BY id DESC LIMIT 1`))[0];
       if (!last || Date.now() - new Date(last.started_at) > 20 * 3600e3) R.runResearch({ trigger: 'au réveil' });
     } catch (e) { console.error(e); }
