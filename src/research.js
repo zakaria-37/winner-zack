@@ -16,7 +16,7 @@ const DEFAULT_NICHES = [
 ];
 
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
-const SEARCH_TOOL = process.env.WEB_SEARCH_TOOL || 'web_search_20260318';
+const SEARCH_TOOL = process.env.WEB_SEARCH_TOOL || 'web_search_20260209';
 const MAX_SEARCHES = parseInt(process.env.MAX_SEARCHES_PER_NICHE || '8', 10);
 const NICHES_PER_RUN = parseInt(process.env.NICHES_PER_RUN || '4', 10);
 
