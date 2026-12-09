@@ -317,6 +317,20 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'pwd') $('#login').click(); if (e.key === 'Escape') closeSheet(); });
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+// Mises à jour : vérifier le service worker à chaque ouverture / retour sur l'app,
+// et recharger une fois quand la nouvelle version prend la main.
+if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return; // 1re installation : pas besoin de recharger
+    reloaded = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then(reg => {
+    reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+  }).catch(() => {});
+}
 refresh();
 api('/api/runs').then(r => { if (r.running) { $('#btnRefresh').classList.add('spin'); watchRun(); } }).catch(() => {});

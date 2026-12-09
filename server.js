@@ -165,8 +165,17 @@ app.get('/api/cron', async (req, res) => {
   res.send('veille lancée');
 });
 
-app.use(express.static(path.join(__dirname, 'public'), { maxAge: '1h', setHeaders: (res, p) => { if (p.endsWith('sw.js')) res.setHeader('Cache-Control', 'no-cache'); } }));
-app.get(/^\/(?!api).*/, (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+// Le code de l'app (HTML, JS, CSS, manifest, service worker) est toujours revérifié auprès du serveur
+// (no-cache + ETag : réponse 304 légère si rien n'a changé) pour que les mises à jour arrivent tout de suite.
+// Seules les icônes restent en cache 1 h.
+app.use(express.static(path.join(__dirname, 'public'), {
+  maxAge: '1h',
+  setHeaders: (res, p) => { if (/\.(html|js|css|webmanifest)$/.test(p)) res.setHeader('Cache-Control', 'no-cache'); },
+}));
+app.get(/^\/(?!api).*/, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
 
 app.use((err, _req, res, _next) => { console.error(err); res.status(500).json({ error: err.message }); });
 
